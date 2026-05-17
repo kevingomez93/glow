@@ -1,0 +1,540 @@
+openapi: "3.1.0"
+info:
+  title: Glow Auth API
+  description: |
+    Production-quality MVP authentication service.
+    Supports email/password, JWT, refresh token rotation, session cookies,
+    API keys, OAuth2/OIDC (Google + GitHub), RBAC, rate limiting, and audit logs.
+  version: "1.0.0"
+  contact:
+    name: Glow API
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: auth
+    description: Email/password authentication and token management
+  - name: sessions
+    description: Session management
+  - name: api-keys
+    description: API key management
+  - name: oauth
+    description: OAuth2/OIDC login flows
+  - name: health
+    description: Service health
+
+# ─── Security Schemes ──────────────────────────────────────────────────────────
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    ApiKeyHeader:
+      type: apiKey
+      in: header
+      name: X-API-Key
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: session
+
+  schemas:
+    TokenResponse:
+      type: object
+      properties:
+        access_token:
+          type: string
+          description: Short-lived JWT access token (15m default)
+        refresh_token:
+          type: string
+          description: Long-lived opaque refresh token (7d default). Store securely.
+        expires_in:
+          type: integer
+          description: Seconds until access_token expires
+        token_type:
+          type: string
+          example: Bearer
+      required: [access_token, refresh_token, expires_in, token_type]
+
+    Error:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+      required: [error]
+
+    User:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        session_id:
+          type: string
+          format: uuid
+        roles:
+          type: array
+          items:
+            type: string
+        scopes:
+          type: array
+          items:
+            type: string
+
+    Session:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        user_agent:
+          type: string
+        ip:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_seen_at:
+          type: string
+          format: date-time
+        current:
+          type: boolean
+
+    APIKey:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        prefix:
+          type: string
+          description: First 12 characters of the key (safe to display)
+        scopes:
+          type: array
+          items:
+            type: string
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    APIKeyCreated:
+      allOf:
+        - $ref: '#/components/schemas/APIKey'
+        - type: object
+          properties:
+            key:
+              type: string
+              description: |
+                The full plaintext API key. **Shown exactly once.**
+                Store it immediately — it cannot be retrieved again.
+
+# ─── Paths ─────────────────────────────────────────────────────────────────────
+paths:
+
+  # ── Health ──────────────────────────────────────────────────────────────────
+  /health:
+    get:
+      tags: [health]
+      summary: Service health check
+      description: Returns the health status of the API, PostgreSQL, and Redis.
+      operationId: getHealth
+      responses:
+        "200":
+          description: All services healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  postgres: { type: string, example: ok }
+                  redis: { type: string, example: ok }
+                  timestamp: { type: string, format: date-time }
+        "503":
+          description: One or more services degraded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  # ── Auth ────────────────────────────────────────────────────────────────────
+  /auth/register:
+    post:
+      tags: [auth]
+      summary: Register a new user
+      operationId: register
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                  maxLength: 254
+                password:
+                  type: string
+                  minLength: 8
+                  maxLength: 128
+      responses:
+        "201":
+          description: User registered and logged in
+          headers:
+            Set-Cookie:
+              description: Session cookie (`session` or `__Host-session`)
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        "409":
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "422":
+          description: Validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "429":
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/login:
+    post:
+      tags: [auth]
+      summary: Login with email and password
+      operationId: login
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+      responses:
+        "200":
+          description: Login successful
+          headers:
+            Set-Cookie:
+              description: Session cookie
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        "401":
+          description: Invalid credentials
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        "429":
+          description: Rate limit exceeded
+
+  /auth/refresh:
+    post:
+      tags: [auth]
+      summary: Rotate a refresh token
+      description: |
+        Exchanges a valid refresh token for a new access+refresh token pair.
+        The presented refresh token is immediately consumed (rotation).
+        Reusing a consumed token revokes the entire token family and the associated session.
+      operationId: refreshToken
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refresh_token]
+              properties:
+                refresh_token:
+                  type: string
+      responses:
+        "200":
+          description: Tokens refreshed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        "401":
+          description: Refresh token invalid, expired, or reused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /auth/logout:
+    post:
+      tags: [auth]
+      summary: Logout the current session
+      operationId: logout
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        "204":
+          description: Logged out; session cookie cleared
+          headers:
+            Set-Cookie:
+              description: Session cookie cleared
+              schema: { type: string }
+        "401":
+          description: Not authenticated
+
+  /auth/me:
+    get:
+      tags: [auth]
+      summary: Get the current authenticated user
+      operationId: getMe
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+        - ApiKeyHeader: []
+      responses:
+        "200":
+          description: Current user info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        "401":
+          description: Not authenticated
+
+  # ── Sessions ────────────────────────────────────────────────────────────────
+  /sessions:
+    get:
+      tags: [sessions]
+      summary: List active sessions for the authenticated user
+      operationId: listSessions
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        "200":
+          description: List of active sessions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sessions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Session'
+        "401":
+          description: Not authenticated
+
+  /sessions/{id}:
+    delete:
+      tags: [sessions]
+      summary: Revoke a specific session
+      operationId: deleteSession
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: Session revoked
+        "404":
+          description: Session not found
+        "401":
+          description: Not authenticated
+
+  # ── API Keys ─────────────────────────────────────────────────────────────────
+  /api-keys:
+    post:
+      tags: [api-keys]
+      summary: Create an API key
+      description: |
+        Creates a new API key. The full key is returned **exactly once** in the `key` field.
+        Store it immediately — it cannot be retrieved again.
+      operationId: createAPIKey
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  maxLength: 100
+                scopes:
+                  type: array
+                  items:
+                    type: string
+                expires_at:
+                  type: string
+                  format: date-time
+                  nullable: true
+      responses:
+        "201":
+          description: API key created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKeyCreated'
+        "401":
+          description: Not authenticated
+
+    get:
+      tags: [api-keys]
+      summary: List API keys for the authenticated user
+      operationId: listAPIKeys
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      responses:
+        "200":
+          description: List of active API keys
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  api_keys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/APIKey'
+
+  /api-keys/{id}:
+    delete:
+      tags: [api-keys]
+      summary: Revoke an API key
+      operationId: deleteAPIKey
+      security:
+        - BearerAuth: []
+        - SessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "204":
+          description: API key revoked
+        "404":
+          description: API key not found
+        "401":
+          description: Not authenticated
+
+  # ── OAuth ────────────────────────────────────────────────────────────────────
+  /oauth/{provider}/login:
+    get:
+      tags: [oauth]
+      summary: Initiate OAuth login
+      description: |
+        Redirects the browser to the provider's authorization page.
+        A state parameter is stored in a short-lived cookie for CSRF protection.
+        **Supported providers:** `google`, `github`
+      operationId: oauthLogin
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [google, github]
+      responses:
+        "307":
+          description: Redirect to provider
+        "404":
+          description: Provider not found or not configured
+
+  /oauth/{provider}/callback:
+    get:
+      tags: [oauth]
+      summary: OAuth callback — exchange code for tokens
+      description: |
+        Called by the OAuth provider after user authorization.
+        Exchanges the authorization code, creates or links a user account,
+        and returns access + refresh tokens (plus sets a session cookie).
+      operationId: oauthCallback
+      parameters:
+        - name: provider
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [google, github]
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Existing user logged in
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/TokenResponse'
+                  - type: object
+                    properties:
+                      new_user: { type: boolean }
+        "201":
+          description: New user created and logged in
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/TokenResponse'
+                  - type: object
+                    properties:
+                      new_user: { type: boolean }
+        "400":
+          description: Invalid state or missing code
+        "500":
+          description: OAuth exchange failed
